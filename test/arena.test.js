@@ -18,8 +18,9 @@ describe('WarOfLordsArena v3', () => {
   });
 
   const buy = (who, tier, qty, price) => arena.connect(who).buyTickets(tier, qty, { value: E(price * qty) });
+  const ready = async (tier, n = 10) => { for (let i = 0; i < n; i++) await arena.connect(players[i]).setReady(tier); };
   async function fillRoom(tier, price, n = 10) {
-    for (let i = 0; i < n; i++) await buy(players[i], tier, 1, price);
+    for (let i = 0; i < n; i++) { await buy(players[i], tier, 1, price); await arena.connect(players[i]).setReady(tier); }
     return players.slice(0, n).map((p) => p.address);
   }
 
@@ -109,6 +110,7 @@ describe('WarOfLordsArena v3', () => {
     it('a tier can never pay from another tier (fabricated room cannot drain the pool)', async () => {
       await fillRoom(4, 100); // rich pool in tier 4
       for (let i = 0; i < 10; i++) await buy(players[i], 1, 1, 10);
+      await ready(1);
       await arena.connect(oracle).startRoom(rid('a'), 1, players.slice(0, 10).map((p) => p.address));
       // second tier-1 room: players have no tickets left -> impossible to register
       await expect(arena.connect(oracle).startRoom(rid('b'), 1, players.slice(0, 10).map((p) => p.address))).to.be.revertedWith('player has no ticket');
@@ -122,7 +124,8 @@ describe('WarOfLordsArena v3', () => {
       expect(await arena.tickets(addrs[0], 1)).to.equal(1);
       expect(await arena.pool(1)).to.equal(E(70));
       await expect(arena.connect(oracle).cancelRoom(rid('c'), addrs)).to.be.revertedWith('room not running');
-      // timeout path
+      // timeout path (returned tickets need a new confirmation)
+      await ready(1);
       await arena.connect(oracle).startRoom(rid('d'), 1, addrs);
       await time.increase(7 * 24 * 3600 + 1);
       await arena.connect(stranger).cancelRoom(rid('d'), addrs);
@@ -145,6 +148,67 @@ describe('WarOfLordsArena v3', () => {
       let pools = 0n;
       for (const t of [1, 2, 3, 4]) pools += await arena.pool(t);
       expect(await ethers.provider.getBalance(await arena.getAddress())).to.equal(pools + claim);
+    });
+  });
+
+  describe('player consent', () => {
+    it('the oracle can not use a ticket without setReady, after it expired or after cancelReady', async () => {
+      for (let i = 0; i < 10; i++) await buy(players[i], 1, 1, 10);
+      const addrs = players.slice(0, 10).map((p) => p.address);
+      const start = () => arena.connect(oracle).startRoom(rid('s'), 1, addrs);
+      await expect(start()).to.be.revertedWith('player not ready');
+      await ready(1, 9);
+      await expect(start()).to.be.revertedWith('player not ready');
+      await arena.connect(players[9]).setReady(1);
+      await time.increase(3 * 3600 + 1);
+      await expect(start()).to.be.revertedWith('player not ready');
+      await ready(1);
+      await arena.connect(players[4]).cancelReady(1);
+      await expect(start()).to.be.revertedWith('player not ready');
+      await arena.connect(players[4]).setReady(1);
+      await start();
+      expect(await arena.readyUntil(addrs[0], 1)).to.equal(0);
+    });
+    it('one confirmation is good for one match only', async () => {
+      for (let i = 0; i < 10; i++) await buy(players[i], 1, 2, 10);
+      const addrs = players.slice(0, 10).map((p) => p.address);
+      await ready(1);
+      await arena.connect(oracle).startRoom(rid('one'), 1, addrs);
+      await expect(arena.connect(oracle).startRoom(rid('two'), 1, addrs)).to.be.revertedWith('player not ready');
+    });
+    it('setReady needs a ticket', async () => {
+      await expect(arena.connect(stranger).setReady(1)).to.be.revertedWith('player has no ticket');
+    });
+  });
+
+  describe('payments that can not get stuck', () => {
+    it('a bank that rejects money does not stop sales, its share waits and can be claimed elsewhere', async () => {
+      const bad = await (await ethers.getContractFactory('RejectingWallet')).deploy();
+      await arena.proposeBank(await bad.getAddress());
+      await bad.run(await arena.getAddress(), arena.interface.encodeFunctionData('acceptBank'));
+      await buy(players[0], 1, 1, 10);
+      expect(await arena.claimable(await bad.getAddress())).to.equal(E(3));
+      const before = await ethers.provider.getBalance(stranger.address);
+      await bad.run(await arena.getAddress(), arena.interface.encodeFunctionData('claimTo', [stranger.address]));
+      expect((await ethers.provider.getBalance(stranger.address)) - before).to.equal(E(3));
+    });
+    it('withdrawSurplus takes only what is above the share of unused tickets', async () => {
+      await buy(players[0], 1, 3, 10);
+      await expect(arena.withdrawSurplus(1)).to.be.revertedWith('no surplus');
+      await arena.fundTier(1, { value: E(5) });
+      await expect(arena.connect(stranger).withdrawSurplus(1)).to.be.revertedWith('not owner');
+      await arena.withdrawSurplus(1);
+      expect(await arena.pool(1)).to.equal(E(21));
+      expect(await arena.claimable(bank.address)).to.equal(E(5));
+    });
+    it('surplus can not touch reserved prizes or the pool after a room', async () => {
+      const addrs = await fillRoom(1, 10);
+      await arena.connect(oracle).startRoom(rid('p'), 1, addrs);
+      expect(await arena.unusedTickets(1)).to.equal(0);
+      await expect(arena.withdrawSurplus(1)).to.be.revertedWith('no surplus');
+      await arena.connect(oracle).cancelRoom(rid('p'), addrs);
+      expect(await arena.unusedTickets(1)).to.equal(10);
+      await expect(arena.withdrawSurplus(1)).to.be.revertedWith('no surplus');
     });
   });
 

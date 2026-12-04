@@ -8,7 +8,9 @@ pragma solidity 0.8.24;
  *   1. A player buys any number of tickets of a price tier directly from his wallet.
  *      30% of the price goes IMMEDIATELY to the `bank` wallet (the game's earnings), 70% goes to the
  *      prize pool of that tier. Tickets are not refundable and never expire.
- *   2. When 10 players are matched, the server (`oracle`) registers the room (`startRoom`): the contract
+ *   2. Before looking for a match a player confirms it from his own wallet (`setReady`, valid READY_TIME,
+ *      good for one match). When 10 such players are matched, the server (`oracle`) registers the room
+ *      (`startRoom`): the contract
  *      consumes one ticket of that tier from each of the 10 players and reserves the FIXED prizes from the
  *      tier's pool. Prizes are not a share of "this room's money": they are a fixed table per tier
  *      (1st 3x, 2nd 2x, 3rd 1x, best aggressor 1x the ticket price) and the sum is exactly what the
@@ -20,8 +22,9 @@ pragma solidity 0.8.24;
  *      are given back to the players and the reservation returns to the pool.
  *
  * What the oracle (game server key) can NOT do: choose prize amounts, pay anybody outside a registered
- * room, register a room without 10 players holding a ticket, touch the bank or players' claimable balance.
- * Worst case of a stolen oracle key: it can pick the wrong winners of rooms it registers with real tickets.
+ * room, use the ticket of a player who did not confirm with setReady, touch the bank or players' claimable
+ * balance. It IS trusted to report the match result: with a stolen oracle key the winners of a room could
+ * be chosen wrongly among its 10 players.
  */
 contract WarOfLordsArena {
     // ------------------------------------------------------------------ constants
@@ -32,6 +35,7 @@ contract WarOfLordsArena {
     uint256 public constant THIRD_BPS = 1000;
     uint256 public constant AGGRESSOR_BPS = 1000;
     uint256 public constant ROOM_TIMEOUT = 7 days; // unfinished room can be cancelled by anybody after this
+    uint256 public constant READY_TIME = 3 hours; // how long a player's confirmation for a match is valid
 
     // ------------------------------------------------------------------ access
     address public owner;
@@ -126,7 +130,7 @@ contract WarOfLordsArena {
 
     /// Prices are immutable once added (so the pool accounting of existing tickets always holds).
     function addTier(uint256 price) external onlyOwner returns (uint8 id) {
-        require(price >= 10000 && tierCount < 20, "bad tier");
+        require(price >= 10000 && price % 10000 == 0 && tierCount < 20, "bad tier");
         id = ++tierCount;
         tiers[id] = Tier(price, true);
         emit TierAdded(id, price);
@@ -154,7 +158,11 @@ contract WarOfLordsArena {
     mapping(address => mapping(uint8 => uint256)) public tickets; // player => tier => unused tickets
     mapping(address => uint256) public ticketsBought;
     uint256 public totalToBank;
+    mapping(uint8 => uint256) public unusedTickets; // tickets of a tier not yet used in a room
+    mapping(address => mapping(uint8 => uint256)) public readyUntil; // player => tier => confirmation expiry
 
+    event PlayerReady(address indexed player, uint8 indexed tier, uint256 until);
+    event SurplusWithdrawn(uint8 indexed tier, uint256 amount);
     event TicketsPurchased(address indexed buyer, uint8 indexed tier, uint256 quantity, uint256 paid, uint256 toBank);
 
     function buyTickets(uint8 tier, uint256 quantity) external payable nonReentrant {
@@ -167,9 +175,26 @@ contract WarOfLordsArena {
         pool[tier] += msg.value - toBank;
         tickets[msg.sender][tier] += quantity;
         ticketsBought[msg.sender] += quantity;
+        unusedTickets[tier] += quantity;
         totalToBank += toBank;
         emit TicketsPurchased(msg.sender, tier, quantity, msg.value, toBank);
-        _send(bank, toBank);
+        // A bank wallet that can not receive must not stop ticket sales: its share then waits in claimable.
+        (bool ok,) = bank.call{value: toBank}("");
+        if (!ok) claimable[bank] += toBank;
+    }
+
+    /// "I want to play a match of this tier now." Without it the oracle can not use the caller's ticket.
+    function setReady(uint8 tier) external {
+        require(tickets[msg.sender][tier] > 0, "player has no ticket");
+        uint256 until = block.timestamp + READY_TIME;
+        readyUntil[msg.sender][tier] = until;
+        emit PlayerReady(msg.sender, tier, until);
+    }
+
+    /// Takes the confirmation back (for a player who stopped looking for a match).
+    function cancelReady(uint8 tier) external {
+        readyUntil[msg.sender][tier] = 0;
+        emit PlayerReady(msg.sender, tier, 0);
     }
 
     // ------------------------------------------------------------------ rooms
@@ -208,6 +233,18 @@ contract WarOfLordsArena {
         emit PoolFunded(msg.sender, tier, msg.value);
     }
 
+    /// Moves to the bank only what the pool holds above the share of all unused tickets (top-ups, extras),
+    /// so such money is not locked forever. The players' part of the pool can not be taken.
+    function withdrawSurplus(uint8 tier) external onlyOwner {
+        uint256 price = tiers[tier].price;
+        uint256 owed = unusedTickets[tier] * (price - (price * BANK_BPS) / 10000);
+        require(pool[tier] > owed, "no surplus");
+        uint256 amount = pool[tier] - owed;
+        pool[tier] = owed;
+        claimable[bank] += amount;
+        emit SurplusWithdrawn(tier, amount);
+    }
+
     /// Registers a matched room: consumes one ticket from each of the ROOM_SIZE distinct players
     /// and reserves the fixed prizes from the tier pool.
     function startRoom(bytes32 roomId, uint8 tier, address[] calldata players) external onlyOracle {
@@ -219,6 +256,8 @@ contract WarOfLordsArena {
             address p = players[i];
             require(p != address(0) && !inRoom[roomId][p], "bad or duplicate player");
             require(tickets[p][tier] > 0, "player has no ticket");
+            require(readyUntil[p][tier] >= block.timestamp, "player not ready");
+            readyUntil[p][tier] = 0; // one confirmation = one match
             tickets[p][tier] -= 1;
             inRoom[roomId][p] = true;
         }
@@ -226,6 +265,7 @@ contract WarOfLordsArena {
         uint256 total = a + b + c + d;
         require(pool[tier] >= total, "pool too small");
         pool[tier] -= total;
+        unusedTickets[tier] -= ROOM_SIZE;
         rooms[roomId] = Room(RoomStatus.Started, tier, uint64(block.timestamp), total);
         emit RoomStarted(roomId, tier, players);
     }
@@ -275,15 +315,26 @@ contract WarOfLordsArena {
             tickets[p][r.tier] += 1;
         }
         pool[r.tier] += r.reserved;
+        unusedTickets[r.tier] += ROOM_SIZE;
         emit RoomCancelled(roomId);
     }
 
     // ------------------------------------------------------------------ claims
     function claim() external nonReentrant {
+        _claim(msg.sender);
+    }
+
+    /// Same, but paid to another address (for a winner whose own wallet can not receive).
+    function claimTo(address to) external nonReentrant {
+        require(to != address(0) && to != address(this), "bad address");
+        _claim(to);
+    }
+
+    function _claim(address to) private {
         uint256 amount = claimable[msg.sender];
         require(amount > 0, "nothing to claim");
         claimable[msg.sender] = 0;
-        _send(msg.sender, amount);
+        _send(to, amount);
         emit PrizeClaimed(msg.sender, amount);
     }
 
