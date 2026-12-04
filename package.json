@@ -1,0 +1,14 @@
+{
+  "name": "war-of-lords-arena",
+  "version": "0.1.0",
+  "private": true,
+  "description": "War of Lords - DogeOS testnet tournament contract (tickets, prize pools, claims)",
+  "scripts": {
+    "compile": "hardhat compile",
+    "test": "hardhat test"
+  },
+  "devDependencies": {
+    "@nomicfoundation/hardhat-toolbox": "^5.0.0",
+    "hardhat": "^2.22.0"
+  }
+}
