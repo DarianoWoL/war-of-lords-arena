@@ -184,7 +184,7 @@ contract WarOfLordsArena {
     }
 
     /// "I want to play a match of this tier now." Without it the oracle can not use the caller's ticket.
-    function setReady(uint8 tier) external {
+    function setReady(uint8 tier) external nonReentrant {
         require(tickets[msg.sender][tier] > 0, "player has no ticket");
         uint256 until = block.timestamp + READY_TIME;
         readyUntil[msg.sender][tier] = until;
@@ -192,7 +192,7 @@ contract WarOfLordsArena {
     }
 
     /// Takes the confirmation back (for a player who stopped looking for a match).
-    function cancelReady(uint8 tier) external {
+    function cancelReady(uint8 tier) external nonReentrant {
         readyUntil[msg.sender][tier] = 0;
         emit PlayerReady(msg.sender, tier, 0);
     }
@@ -227,7 +227,7 @@ contract WarOfLordsArena {
     event PoolFunded(address indexed from, uint8 indexed tier, uint256 amount);
 
     /// Optional top-up of a tier's pool (the owner can seed a safety buffer).
-    function fundTier(uint8 tier) external payable {
+    function fundTier(uint8 tier) external payable nonReentrant {
         require(tiers[tier].price > 0 && msg.value > 0, "bad fund");
         pool[tier] += msg.value;
         emit PoolFunded(msg.sender, tier, msg.value);
@@ -235,7 +235,7 @@ contract WarOfLordsArena {
 
     /// Moves to the bank only what the pool holds above the share of all unused tickets (top-ups, extras),
     /// so such money is not locked forever. The players' part of the pool can not be taken.
-    function withdrawSurplus(uint8 tier) external onlyOwner {
+    function withdrawSurplus(uint8 tier) external onlyOwner nonReentrant {
         uint256 price = tiers[tier].price;
         uint256 owed = unusedTickets[tier] * (price - (price * BANK_BPS) / 10000);
         require(pool[tier] > owed, "no surplus");
@@ -247,7 +247,7 @@ contract WarOfLordsArena {
 
     /// Registers a matched room: consumes one ticket from each of the ROOM_SIZE distinct players
     /// and reserves the fixed prizes from the tier pool.
-    function startRoom(bytes32 roomId, uint8 tier, address[] calldata players) external onlyOracle {
+    function startRoom(bytes32 roomId, uint8 tier, address[] calldata players) external onlyOracle nonReentrant {
         require(!paused, "paused");
         require(rooms[roomId].status == RoomStatus.None, "room exists");
         require(tiers[tier].price > 0, "no tier");
@@ -275,9 +275,12 @@ contract WarOfLordsArena {
     function finishRoom(bytes32 roomId, address first, address second, address third, address aggressor)
         external
         onlyOracle
+        nonReentrant
     {
         Room storage r = rooms[roomId];
         require(r.status == RoomStatus.Started, "room not running");
+        // Finishing and the public cancel never overlap in time, so a result can not be front-run by a cancel.
+        require(block.timestamp < uint256(r.startedAt) + ROOM_TIMEOUT, "too late");
         require(first != second && first != third && second != third, "podium must differ");
         require(
             inRoom[roomId][first] && inRoom[roomId][second] && inRoom[roomId][third] && inRoom[roomId][aggressor],
@@ -302,7 +305,7 @@ contract WarOfLordsArena {
     }
 
     /// Room that can not be finished: the players get their tickets back, the reservation returns to the pool.
-    function cancelRoom(bytes32 roomId, address[] calldata players) external {
+    function cancelRoom(bytes32 roomId, address[] calldata players) external nonReentrant {
         Room storage r = rooms[roomId];
         require(r.status == RoomStatus.Started, "room not running");
         require(msg.sender == oracle || block.timestamp >= uint256(r.startedAt) + ROOM_TIMEOUT, "too early");

@@ -131,6 +131,14 @@ describe('WarOfLordsArena v3', () => {
       await arena.connect(stranger).cancelRoom(rid('d'), addrs);
       expect(await arena.tickets(addrs[5], 1)).to.equal(1);
     });
+    it('a result can not be reported after the timeout, so a public cancel never races with it', async () => {
+      const addrs = await fillRoom(1, 10);
+      await arena.connect(oracle).startRoom(rid('late'), 1, addrs);
+      await time.increase(7 * 24 * 3600);
+      await expect(arena.connect(oracle).finishRoom(rid('late'), addrs[0], addrs[1], addrs[2], addrs[3])).to.be.revertedWith('too late');
+      await arena.connect(stranger).cancelRoom(rid('late'), addrs);
+      expect(await arena.tickets(addrs[0], 1)).to.equal(1);
+    });
     it('cancelRoom rejects lists with duplicates or outsiders', async () => {
       const addrs = await fillRoom(1, 10);
       await arena.connect(oracle).startRoom(rid('c'), 1, addrs);

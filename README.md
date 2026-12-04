@@ -16,6 +16,6 @@ Smart contract of War of Lords, a real-time strategy game on the DogeOS **testne
 
 ## Trust assumptions (accepted design)
 - The match result is computed off-chain; the game server (oracle) is trusted to report the winners among the 10 players of a room.
-- An unfinished room can be cancelled by anybody after 7 days. Matches last at most 1 hour.
+- A result can only be reported within 7 days of the start; after that the room can only be cancelled (by anybody). Matches last at most 1 hour.
 - The owner can pause ticket sales and new rooms; claims and cancellations keep working.
 - `ticketsBought`, `totalToBank`, `totalWon` are statistics read by the off-chain app.
